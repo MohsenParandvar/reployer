@@ -1,5 +1,18 @@
 package config
 
+// Supported deployer and update policy values.
+const (
+	DeployerCompose = "compose"
+	PolicyUpdate    = "update"
+)
+
+// IsSupportedUpdatePolicy reports whether p is a supported update policy.
+// Currently only explicit "update" is supported; an empty value is not a
+// policy and is rejected by validation.
+func IsSupportedUpdatePolicy(p string) bool {
+	return p == PolicyUpdate
+}
+
 type Spec struct {
 	File string `yaml:"file"`
 }
