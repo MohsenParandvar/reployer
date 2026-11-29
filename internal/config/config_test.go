@@ -468,3 +468,118 @@ func withFile(s Service, file string) Service {
 	s.Spec.File = file
 	return s
 }
+
+
+
+// TestLoadAbsoluteSpecFile verifies that spec.file absolute paths validate
+// regardless of the working directory. This documents that reployer resolves
+// spec.file relative to the process working directory, so absolute paths work
+// from any directory.
+func TestLoadAbsoluteSpecFile(t *testing.T) {
+	dir := t.TempDir()
+	composePath := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:latest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Config with absolute spec.file path
+	absPath := filepath.Abs(composePath)
+	configBody := fmt.Sprintf(`interval_seconds: 10
+
+services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_policy: update
+    spec:
+      file: %s
+    rollback:
+      enabled: true
+      timeout: 60
+`, absPath)
+
+	configPath := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(configPath, []byte(configBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Change working directory to temp dir; absolute path should still work
+	oldDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldDir) }()
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load() should succeed with absolute spec.file from different dir: %v", err)
+	}
+	if cfg.IntervalSeconds != 10 {
+		t.Errorf("IntervalSeconds = %d, want 10", cfg.IntervalSeconds)
+	}
+	if len(cfg.Services) != 1 {
+		t.Fatalf("len(Services) = %d, want 1", len(cfg.Services))
+	}
+	s := cfg.Services[0]
+	if s.Name != "web" {
+		t.Errorf("service name = %q, want %q", s.Name, "web")
+	}
+	// Absolute path should be preserved even after chdir
+	if s.Spec.File != absPath {
+		t.Errorf("spec.file = %q, want %q (absolute path must be preserved)", s.Spec.File, absPath)
+	}
+}
+
+// TestLoadRelativeSpecFileFailsAfterChdir verifies that a relative spec.file
+// fails validation after changing the working directory, documenting that
+// relative paths are resolved against the process working directory.
+func TestLoadRelativeSpecFileFailsAfterChdir(t *testing.T) {
+	dir := t.TempDir()
+	composePath := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:latest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Config with relative spec.file path
+	configBody := fmt.Sprintf(`interval_seconds: 10
+
+services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_policy: update
+    spec:
+      file: compose.yml
+    rollback:
+      enabled: true
+      timeout: 60
+`)
+
+	configPath := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(configPath, []byte(configBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Change to a different directory
+	originalDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(originalDir) }()
+
+	// Now try to load the config - relative spec.file should fail since
+	# the compose file no longer exists relative to the new working directory
+	_, err = Load(configPath)
+	if err == nil {
+		t.Fatal("expected Load() to fail for relative spec.file after chdir")
+	}
+	if !strings.Contains(err.Error(), "spec.file") {
+		t.Errorf("error must mention spec.file, got %q", err)
+	}
+}
