@@ -3,7 +3,8 @@ package errs
 import "errors"
 
 var (
-	ErrDockerDaemon            = errors.New("docker daemon is not running/installed or image was not found")
+	ErrDockerDaemon            = errors.New("docker daemon is not running or is unreachable")
+	ErrImageNotFound           = errors.New("image not found in local docker daemon")
 	ErrEmptyYamlFile           = errors.New("Yaml file is empty")
 	ErrKeyNotFound             = errors.New("Key not found")
 	ErrServiceNotFound         = errors.New("Service not found")
