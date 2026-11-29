@@ -1,0 +1,305 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// fixture writes a compose file and a config file into a temp dir and
+// returns both paths.
+func fixture(t *testing.T, configBody string) (configPath, composePath string) {
+	t.Helper()
+	dir := t.TempDir()
+	composePath = filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:latest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(configPath, []byte(configBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return configPath, composePath
+}
+
+func validBody(composePath string) string {
+	return fmt.Sprintf(`interval_seconds: 10
+
+services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_policy: update
+    spec:
+      file: %s
+    rollback:
+      enabled: true
+      timeout: 60
+`, composePath)
+}
+
+func mustLoad(t *testing.T, body string) *Config {
+	t.Helper()
+	path, _ := fixture(t, body)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() = %v, want success", err)
+	}
+	return cfg
+}
+
+func loadErr(t *testing.T, body string) error {
+	t.Helper()
+	path, _ := fixture(t, body)
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load() = nil, want an error")
+	}
+	return err
+}
+
+// TestLoadValidConfig accepts a complete, correct configuration.
+func TestLoadValidConfig(t *testing.T) {
+	path, composePath := fixture(t, "")
+	body := validBody(composePath)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() = %v, want success", err)
+	}
+	if cfg.IntervalSeconds != 10 {
+		t.Errorf("IntervalSeconds = %d, want 10", cfg.IntervalSeconds)
+	}
+	if len(cfg.Services) != 1 {
+		t.Fatalf("len(Services) = %d, want 1", len(cfg.Services))
+	}
+	s := cfg.Services[0]
+	if s.Name != "web" || s.Deployer != DeployerCompose || s.Policy != PolicyUpdate {
+		t.Errorf("service = %+v", s)
+	}
+	if s.Spec.File != composePath {
+		t.Errorf("spec.file = %q, want %q", s.Spec.File, composePath)
+	}
+	if !s.Rollback.Enabled || s.Rollback.Timeout != 60 {
+		t.Errorf("rollback = %+v", s.Rollback)
+	}
+}
+
+func TestLoadAppliesDefaultInterval(t *testing.T) {
+	_, composePath := fixture(t, "")
+	body := fmt.Sprintf(`services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_policy: update
+    spec:
+      file: %s
+`, composePath)
+	cfg := mustLoad(t, body)
+	if cfg.IntervalSeconds != DefaultIntervalSeconds {
+		t.Errorf("IntervalSeconds = %d, want default %d", cfg.IntervalSeconds, DefaultIntervalSeconds)
+	}
+}
+
+func TestLoadRejectsNegativeInterval(t *testing.T) {
+	_, composePath := fixture(t, "")
+	body := fmt.Sprintf(`interval_seconds: -5
+
+services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_policy: update
+    spec:
+      file: %s
+`, composePath)
+	err := loadErr(t, body)
+	if !strings.Contains(err.Error(), "interval_seconds") {
+		t.Errorf("error must mention interval_seconds, got %q", err)
+	}
+}
+
+func TestValidateRejectsNonPositiveInterval(t *testing.T) {
+	for _, v := range []int{0, -1} {
+		cfg := &Config{IntervalSeconds: v}
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("Validate() with interval %d = nil, want error", v)
+		}
+		if err != nil && !strings.Contains(err.Error(), "interval_seconds") {
+			t.Errorf("error must mention interval_seconds, got %q", err)
+		}
+	}
+}
+
+func TestLoadRejectsUnknownTopLevelKey(t *testing.T) {
+	_, composePath := fixture(t, "")
+	body := fmt.Sprintf(`interval_second: 10
+
+services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_policy: update
+    spec:
+      file: %s
+`, composePath)
+	err := loadErr(t, body)
+	if !strings.Contains(err.Error(), "interval_second") {
+		t.Errorf("strict decoding must reject the typo'd key, got %q", err)
+	}
+}
+
+func TestLoadRejectsUnknownServiceKey(t *testing.T) {
+	_, composePath := fixture(t, "")
+	body := fmt.Sprintf(`interval_seconds: 10
+
+services:
+  - name: web
+    image: nginx
+    deployer: compose
+    update_police: update
+    spec:
+      file: %s
+`, composePath)
+	err := loadErr(t, body)
+	if !strings.Contains(err.Error(), "update_police") {
+		t.Errorf("strict decoding must reject the typo'd service key, got %q", err)
+	}
+}
+
+func TestValidateServiceProblems(t *testing.T) {
+	missingCompose := filepath.Join(t.TempDir(), "no-such-compose.yml")
+
+	tests := []struct {
+		name    string
+		service Service
+		want    string
+	}{
+		{
+			name:    "missing name",
+			service: validService(""),
+			want:    "name must not be empty",
+		},
+		{
+			name:    "empty deployer",
+			service: withDeployer(validService("web"), ""),
+			want:    `deployer must be "compose"`,
+		},
+		{
+			name:    "unsupported deployer",
+			service: withDeployer(validService("web"), "kubernetes"),
+			want:    `deployer must be "compose"`,
+		},
+		{
+			name:    "empty update_policy",
+			service: withPolicy(validService("web"), ""),
+			want:    `update_policy must be set to "update"`,
+		},
+		{
+			name:    "unsupported update_policy",
+			service: withPolicy(validService("web"), "stop"),
+			want:    `update_policy must be set to "update"`,
+		},
+		{
+			name:    "empty spec.file",
+			service: withFile(validService("web"), ""),
+			want:    "spec.file must not be empty",
+		},
+		{
+			name:    "spec.file does not exist",
+			service: withFile(validService("web"), missingCompose),
+			want:    "spec.file",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{IntervalSeconds: 10, Services: []Service{tt.service}}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatal("Validate() = nil, want error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error must contain %q, got %q", tt.want, err)
+			}
+			// Every message must carry the service index.
+			if !strings.Contains(err.Error(), "services[0]") {
+				t.Errorf("error must contain the service index, got %q", err)
+			}
+		})
+	}
+}
+
+func TestValidateDuplicateNames(t *testing.T) {
+	cfg := &Config{
+		IntervalSeconds: 10,
+		Services: []Service{
+			validService("web"),
+			validService("web"),
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil for duplicate names, want error")
+	}
+	if !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("error must report the duplicate, got %q", err)
+	}
+}
+
+// TestValidateReturnsAllProblemsAtOnce verifies every invalid service is
+// reported in a single error, not just the first one.
+func TestValidateReturnsAllProblemsAtOnce(t *testing.T) {
+	cfg := &Config{
+		IntervalSeconds: 10,
+		Services: []Service{
+			withDeployer(validService("a"), "bogus"),
+			withPolicy(validService("b"), ""),
+			withFile(validService("c"), ""),
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil, want error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"services[0]", "services[1]", "services[2]"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error must mention %s, got %q", want, msg)
+		}
+	}
+	if n := strings.Count(msg, "services["); n < 3 {
+		t.Errorf("want at least 3 problems, got %d: %q", n, msg)
+	}
+}
+
+func validService(name string) Service {
+	return Service{
+		Name:     name,
+		Image:    "nginx",
+		Deployer: DeployerCompose,
+		Policy:   PolicyUpdate,
+		Spec:     Spec{File: "compose.yml"},
+	}
+}
+
+func withDeployer(s Service, deployer string) Service {
+	s.Deployer = deployer
+	return s
+}
+
+func withPolicy(s Service, policy string) Service {
+	s.Policy = policy
+	return s
+}
+
+func withFile(s Service, file string) Service {
+	s.Spec.File = file
+	return s
+}
