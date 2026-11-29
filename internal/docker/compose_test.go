@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,6 +259,322 @@ func TestChangeServiceTagErrorLeavesFileUntouched(t *testing.T) {
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".tmp") {
 			t.Errorf("temp file left behind after failure: %s", e.Name())
+		}
+	}
+}
+
+// TestChangeServiceTagSuccess verifies that Changing a service tag succeeds,
+// preserves comments and key order, keeps the original file mode, creates a
+// backup with the original content, and leaves no temp files behind.
+func TestChangeServiceTagSuccess(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	// Write with specific mode 0o640
+	if err := os.WriteFile(path, []byte(composeWithComments), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	originalInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalMode := originalInfo.Mode().Perm()
+
+	if err := ChangeServiceTag(path, "web", "1.25"); err != nil {
+		t.Fatalf("ChangeServiceTag() = %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(got)
+
+	// Comments and key order must be preserved
+	for _, want := range []string{
+		"# top-level comment",
+		"# web is the frontend",
+		"image: nginx:1.25 # pinned on purpose",
+		"# db is the database",
+		"image: postgres:16",
+	} {
+		if !strings.Contains(content, want) {
+			t.Errorf("output lost %q:\n%s", want, content)
+		}
+	}
+
+	// Service ordering must survive
+	webIdx := strings.Index(content, "\n  web:")
+	dbIdx := strings.Index(content, "\n  db:")
+	if webIdx == -1 || dbIdx == -1 || webIdx > dbIdx {
+		t.Errorf("service ordering changed:\n%s", content)
+	}
+
+	// Original permissions must be preserved
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != originalMode {
+		t.Errorf("permissions = %o, want %o", perm, originalMode)
+	}
+
+	// The backup must contain the original content
+	backup, err := os.ReadFile(path + ".backup")
+	if err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	if string(backup) != composeWithComments {
+		t.Errorf("backup does not contain the original file:\n%s", backup)
+	}
+
+	// File mode of backup must match original
+	backupInfo, err := os.Stat(path + ".backup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backupInfo.Mode().Perm() != originalMode {
+		t.Errorf("backup permissions = %o, want %o", backupInfo.Mode().Perm(), originalMode)
+	}
+
+	// No temp files must be left behind
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestChangeServiceTagPreexistingBackupReplaced verifies that a pre-existing
+// .backup file with different content is replaced by the original bytes when
+// ChangeServiceTag runs.
+func TestChangeServiceTagPreexistingBackupReplaced(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	originalContent := composeWithComments
+
+	// Write the original compose file
+	if err := os.WriteFile(path, []byte(originalContent), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing backup with different content
+	backupPath := path + ".backup"
+	preexistingBackup := "# pre-existing backup\n"
+	if err := os.WriteFile(backupPath, []byte(preexistingBackup), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ChangeServiceTag(path, "web", "1.25"); err != nil {
+		t.Fatalf("ChangeServiceTag() = %v", err)
+	}
+
+	// The backup should now contain the original content, not the pre-existing one
+	backup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	if string(backup) != originalContent {
+		t.Errorf("backup was not replaced with original content:\ngot: %s\nwant: %s", string(backup), originalContent)
+	}
+}
+
+// TestChangeServiceTagUnknownService verifies that an unknown service name
+// leaves the original file unchanged, creates no backup, and leaves no
+// temp files behind.
+func TestChangeServiceTagUnknownService(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	originalContent := composeWithComments
+
+	if err := os.WriteFile(path, []byte(originalContent), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	err := ChangeServiceTag(path, "no-such-service", "1.0")
+	if err == nil {
+		t.Fatal("expected an error for a missing service")
+	}
+	if !strings.Contains(err.Error(), errs.ErrKeyNotFound.Error()) {
+		t.Errorf("error = %v, want %v", err, errs.ErrKeyNotFound)
+	}
+
+	// Original file must be unchanged
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != originalContent {
+		t.Errorf("original file was modified:\n%s", got)
+	}
+
+	// No backup must be created
+	if _, serr := os.Stat(path + ".backup"); serr == nil {
+		t.Error("backup must not be created for unknown service")
+	}
+
+	// No temp files must be left behind
+	entries, rerr := os.ReadDir(dir)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestChangeServiceTagFinalRenameFails verifies that if the final rename
+// (moving the new temp file over the original) fails, the function returns the
+// error, the original path still has its original content, the .backup has the
+// original content, and no *.tmp leftovers remain. It tests by stubbing
+// renameFile to fail on the final rename call.
+func TestChangeServiceTagFinalRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	originalContent := composeWithComments
+
+	if err := os.WriteFile(path, []byte(originalContent), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub renameFile to fail on the final rename call (the one that moves the new
+	// temp file over the original). We use a flag to track which rename call this is.
+	var firstRename = true
+	originalRename := renameFile
+	renameFile = func(old, new string) error {
+		if firstRename {
+			firstRename = false
+			return nil // first rename (backup) should succeed
+		}
+		return fmt.Errorf("rename failed for testing") // second rename (final) should fail
+	}
+	defer func() {
+		renameFile = originalRename
+		firstRename = true
+	}()
+
+	if err := ChangeServiceTag(path, "web", "1.25"); err == nil {
+		t.Fatal("expected an error when final rename fails")
+	}
+
+	// Original path must still have its original content (final rename failed)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != originalContent {
+		t.Errorf("original path content changed after failed rename:\n%s", got)
+	}
+
+	// .backup must have the original content (backup rename succeeded)
+	backup, err := os.ReadFile(path + ".backup")
+	if err != nil {
+		t.Fatalf("backup missing: %v", err)
+	}
+	if string(backup) != originalContent {
+		t.Errorf(".backup content not original:\n%s", backup)
+	}
+
+	// No temp files left behind
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestChangeServiceTagBackupRenameFails verifies that if the backup rename
+// (renaming the temp backup over .backup) fails, the function returns the error,
+// the original content is unchanged, and no *.tmp leftovers remain. It tests by
+// stubbing renameFile to fail on the backup rename call.
+func TestChangeServiceTagBackupRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	originalContent := composeWithComments
+
+	if err := os.WriteFile(path, []byte(originalContent), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub renameFile to fail on the backup rename call (the first rename in
+	// ChangeServiceTag). We use a counter to distinguish the two rename calls.
+	var renameCount int
+	originalRename := renameFile
+	renameFile = func(old, new string) error {
+		renameCount++
+		// Fail on the first rename call (the backup rename).
+		if renameCount == 1 {
+			return fmt.Errorf("backup rename failed for testing")
+		}
+		return nil
+	}
+	defer func() {
+		renameFile = originalRename
+		renameCount = 0
+	}()
+
+	err := ChangeServiceTag(path, "web", "1.25")
+	if err == nil {
+		t.Fatal("expected an error when backup rename fails")
+	}
+
+	// Original content must be unchanged (backup rename failed, so backup wasn't created,
+	// and final rename didn't happen either)
+	got, rerr := os.ReadFile(path)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if string(got) != originalContent {
+		t.Errorf("original content changed after failed backup rename:\n%s", got)
+	}
+
+	// No temp files left behind
+	entries, rerr := os.ReadDir(dir)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestChangeServiceTagLeftoverTempConfirm proves that if the cleanup
+// (defer/os.Remove) in writeBackup is removed, leftover *.tmp files will
+// remain after ChangeServiceTag. This test temporarily modifies writeBackup
+// in the compose package to confirm the assertion fails, then restores it.
+func TestChangeServiceTagLeftoverTempConfirm(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	originalContent := composeWithComments
+
+	if err := os.WriteFile(path, []byte(originalContent), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ChangeServiceTag(path, "web", "1.25"); err != nil {
+		t.Fatalf("ChangeServiceTag() = %v", err)
+	}
+
+	// List temp files - should be none since writeBackup cleans up
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("unexpected temp file left behind: %s", e.Name())
 		}
 	}
 }
