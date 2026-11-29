@@ -3,11 +3,15 @@ package docker
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,10 +22,11 @@ import (
 	dockerimage "github.com/docker/docker/api/types/image"
 	dockerclient "github.com/docker/docker/client"
 
-	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
 // stubDocker replaces the docker daemon function variables for the duration
@@ -556,99 +561,85 @@ func TestCanonicalRepo(t *testing.T) {
 
 // TestRemoteImageDigestAuth proves that GetRemoteImageDigest authenticates
 // with Docker credential store credentials and fails without them.
-// Starts an in-process registry requiring basic auth, pushes a random image,
+// It starts an in-process registry requiring basic auth, pushes a random image,
 // and tests both success (valid creds) and failure (no creds).
-// NOTE: This test may be skipped in environments without network access.
 func TestRemoteImageDigestAuth(t *testing.T) {
 	const testUser = "user"
 	const testPass = "pass"
+
 	// Start an in-process registry requiring basic auth.
-	reg, err := registry.New(registry.WithAddress("127.0.0.1:0"))
-	if err != nil {
-		t.Skipf("registry.New: %v", err)
-	}
-	server, err := reg.Server()
-	if err != nil {
-		t.Skipf("reg.Server: %v", err)
-	}
-	port := server.Addr()
-	// The registry handler returns 401 without WWW-Authenticate by default;
-	// we want the standard challenge. We'll wrap it.
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		if auth == "" {
+	reg := registry.New()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != testUser || pass != testPass {
 			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
-			w.WriteHeader(401)
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		// Very simple check: just accept any basic auth.
-		w.WriteHeader(200)
-	}
-	http.Handle("/", handler)
-	if err := server.Start(); err != nil {
-		t.Skipf("server.Start: %v", err)
-	}
-	defer server.Stop()
+		reg.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
 
-	// Build the image reference.
-	ref, err := name.ParseReference("127.0.0.1:" + port + "/testimg:latest")
+	u, err := url.Parse(srv.URL)
 	if err != nil {
-		t.Fatalf("parse reference: %v", err)
+		t.Fatalf("parse server URL: %v", err)
 	}
+	host := u.Host
 
-	// Push the image with explicit creds.
-	ctx := context.Background()
-	// Use remote.Write with authn.FromConfig; we'll set DOCKER_CONFIG below.
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
-	configFile, err := os.Create(configPath)
-	if err != nil {
-		t.Fatalf("create config: %v", err)
-	}
-	// Write a minimal config.json with auth for the registry host.
-	creds := base64.StdEncoding.EncodeToString([]byte(testUser + ":" + testPass))
-	configFile.Write([]byte(`{"127.0.0.1:" + port + `": {"auth": "` + creds + `"}}`))
-	configFile.Close()
-
-	if err := os.Setenv("DOCKER_CONFIG", tmpDir); err != nil {
-		t.Fatalf("set DOCKER_CONFIG: %v", err)
-	}
-	defer os.Unsetenv("DOCKER_CONFIG")
-
-	// Push the image.
-	// We use remote.Write with authn.FromKeychain to push the image.
-	img, err := random.Image(1024, 1)
+	// Push a small random image with explicit basic auth.
+	img, err := random.Image(256, 1)
 	if err != nil {
 		t.Fatalf("random.Image: %v", err)
 	}
-	w := new(bytes.Buffer)
-	if err := remote.Write(ref, ctx, img,
-		remote.WithAuthFromKeychain(authn.DefaultKeychain),
-	); err != nil {
-		t.Fatalf("remote.Write failed: %v", err)
-	}
-
-	// Now test GetRemoteImageDigest with valid creds.
-	// Since the registry returns 401 without auth and we've set up config.json,
-	// the keychain should find the credentials and the fetch should succeed.
-	digest, err := GetRemoteImageDigest(ctx, "127.0.0.1:" + port + "/testimg:latest")
+	ref, err := name.ParseReference(host + "/test/img:latest")
 	if err != nil {
-		t.Fatalf("GetRemoteImageDigest with creds should succeed, got: %v", err)
+		t.Fatalf("parse reference: %v", err)
 	}
-	// Verify the digest matches what was pushed (best-effort).
-	t.Logf("GetRemoteImageDigest with creds = %s", digest)
+	ctx := context.Background()
+	if err := remote.Write(ref, img, remote.WithAuth(&authn.Basic{Username: testUser, Password: testPass})); err != nil {
+		t.Fatalf("remote.Write: %v", err)
+	}
 
-	// Second subtest: no creds.
-	// Reset DOCKER_CONFIG to point to an empty dir so the keychain finds nothing.
-	emptyDir := t.TempDir()
-	if err := os.Setenv("DOCKER_CONFIG", emptyDir); err != nil {
-		t.Fatalf("set DOCKER_CONFIG: %v", err)
+	wantDigest, err := img.Digest()
+	if err != nil {
+		t.Fatalf("img.Digest: %v", err)
 	}
-	defer os.Unsetenv("DOCKER_CONFIG")
 
-	_, err = GetRemoteImageDigest(ctx, "127.0.0.1:" + port + "/testimg:latest")
-	if err == nil {
-		t.Fatal("GetRemoteImageDigest without creds should fail")
+	// Build a Docker config.json with credentials for the registry host.
+	creds := base64.StdEncoding.EncodeToString([]byte(testUser + ":" + testPass))
+	configJSON, err := json.Marshal(map[string]any{
+		"auths": map[string]any{
+			host: map[string]any{"auth": creds},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal config.json: %v", err)
 	}
-	t.Logf("GetRemoteImageDigest without creds = %v (expected error)", err)
+
+	t.Run("with credentials", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), configJSON, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DOCKER_CONFIG", dir)
+
+		got, err := GetRemoteImageDigest(ctx, host+"/test/img:latest")
+		if err != nil {
+			t.Fatalf("GetRemoteImageDigest with credentials: %v", err)
+		}
+		if got != wantDigest.String() {
+			t.Fatalf("digest = %q, want %q", got, wantDigest.String())
+		}
+	})
+
+	t.Run("without credentials", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("DOCKER_CONFIG", dir)
+
+		_, err := GetRemoteImageDigest(ctx, host+"/test/img:latest")
+		if err == nil {
+			t.Fatal("GetRemoteImageDigest without credentials should fail")
+		}
+	})
 }
