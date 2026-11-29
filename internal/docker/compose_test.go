@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -443,48 +444,48 @@ func TestChangeServiceTagFinalRenameFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Stub renameFile to fail on the final rename call (the one that moves the new
-	// temp file over the original). We use a flag to track which rename call this is.
-	var firstRename = true
+	// Stub renameFile to fail when the destination is the compose path
+	// (the final rename). The backup rename should succeed.
+	errInjected := fmt.Errorf("rename failed for testing")
 	originalRename := renameFile
 	renameFile = func(old, new string) error {
-		if firstRename {
-			firstRename = false
-			return nil // first rename (backup) should succeed
+		if new == path {
+			return errInjected
 		}
-		return fmt.Errorf("rename failed for testing") // second rename (final) should fail
+		return os.Rename(old, new)
 	}
-	defer func() {
-		renameFile = originalRename
-		firstRename = true
-	}()
+	t.Cleanup(func() { renameFile = originalRename })
 
-	if err := ChangeServiceTag(path, "web", "1.25"); err == nil {
+	err := ChangeServiceTag(path, "web", "1.25")
+	if err == nil {
 		t.Fatal("expected an error when final rename fails")
+	}
+	if !errors.Is(err, errInjected) {
+		t.Fatalf("error must wrap injected error; got %v", err)
 	}
 
 	// Original path must still have its original content (final rename failed)
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	got, rerr := os.ReadFile(path)
+	if rerr != nil {
+		t.Fatal(rerr)
 	}
 	if string(got) != originalContent {
 		t.Errorf("original path content changed after failed rename:\n%s", got)
 	}
 
 	// .backup must have the original content (backup rename succeeded)
-	backup, err := os.ReadFile(path + ".backup")
-	if err != nil {
-		t.Fatalf("backup missing: %v", err)
+	backup, rerr := os.ReadFile(path + ".backup")
+	if rerr != nil {
+		t.Fatalf("backup missing: %v", rerr)
 	}
 	if string(backup) != originalContent {
 		t.Errorf(".backup content not original:\n%s", backup)
 	}
 
 	// No temp files left behind
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
+	entries, rerr := os.ReadDir(dir)
+	if rerr != nil {
+		t.Fatal(rerr)
 	}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".tmp") {
@@ -506,26 +507,24 @@ func TestChangeServiceTagBackupRenameFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Stub renameFile to fail on the backup rename call (the first rename in
-	// ChangeServiceTag). We use a counter to distinguish the two rename calls.
-	var renameCount int
+	// Stub renameFile to fail when the destination ends with .backup
+	// (the backup rename). The final rename should not happen.
+	errInjected := fmt.Errorf("backup rename failed for testing")
 	originalRename := renameFile
 	renameFile = func(old, new string) error {
-		renameCount++
-		// Fail on the first rename call (the backup rename).
-		if renameCount == 1 {
-			return fmt.Errorf("backup rename failed for testing")
+		if strings.HasSuffix(new, ".backup") {
+			return errInjected
 		}
-		return nil
+		return os.Rename(old, new)
 	}
-	defer func() {
-		renameFile = originalRename
-		renameCount = 0
-	}()
+	t.Cleanup(func() { renameFile = originalRename })
 
 	err := ChangeServiceTag(path, "web", "1.25")
 	if err == nil {
 		t.Fatal("expected an error when backup rename fails")
+	}
+	if !errors.Is(err, errInjected) {
+		t.Fatalf("error must wrap injected error; got %v", err)
 	}
 
 	// Original content must be unchanged (backup rename failed, so backup wasn't created,
@@ -575,6 +574,58 @@ func TestChangeServiceTagLeftoverTempConfirm(t *testing.T) {
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".tmp") {
 			t.Errorf("unexpected temp file left behind: %s", e.Name())
+		}
+	}
+}
+
+// TestChangeServiceTagBackupWriteFails verifies that when writing the backup
+// fails (e.g. createTemp fails on the .backup.*.tmp pattern), the error is
+// returned, the original is unchanged, and no temp file is left behind.
+func TestChangeServiceTagBackupWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	originalContent := composeWithComments
+
+	if err := os.WriteFile(path, []byte(originalContent), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub createTemp to fail on .backup.*.tmp pattern.
+	errInjected := fmt.Errorf("createTemp failed for testing")
+	originalCreateTemp := createTemp
+	createTemp = func(dir, pattern string) (*os.File, error) {
+		if strings.HasPrefix(pattern, strings.TrimSuffix(filepath.Base(path), ".yml")+".backup") || strings.Contains(pattern, ".backup") {
+			return nil, errInjected
+		}
+		return os.CreateTemp(dir, pattern)
+	}
+	t.Cleanup(func() { createTemp = originalCreateTemp })
+
+	err := ChangeServiceTag(path, "web", "1.25")
+	if err == nil {
+		t.Fatal("expected an error when backup write fails")
+	}
+	if !errors.Is(err, errInjected) {
+		t.Fatalf("error must wrap injected error; got %v", err)
+	}
+
+	// Original must be unchanged
+	got, rerr := os.ReadFile(path)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if string(got) != originalContent {
+		t.Errorf("original content changed after failed backup write:\n%s", got)
+	}
+
+	// No temp files left behind
+	entries, rerr := os.ReadDir(dir)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temp file left behind: %s", e.Name())
 		}
 	}
 }

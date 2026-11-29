@@ -17,6 +17,10 @@ import (
 // by default, but can be replaced in tests to simulate rename failures.
 var renameFile = os.Rename
 
+// createTemp is the function used to create temporary files. It is assigned to
+// os.CreateTemp by default, but can be replaced in tests to simulate failures.
+var createTemp = os.CreateTemp
+
 type ComposeService struct {
 	Image string `yaml:"image"`
 }
@@ -109,34 +113,43 @@ func ChangeServiceTag(composeFilePath string, serviceName string, tag string) er
 		return err
 	}
 
+	// Remove the new temp file on every error path. After a successful final
+	// rename the removal is a harmless no-op.
+	finalRenamed := false
+	defer func() {
+		if !finalRenamed {
+			os.Remove(tempFilePath)
+		}
+	}()
+
 	// Copy the original bytes to a backup temp file, fsync, then atomically
 	// rename it to <file>.backup. This ensures the original exists at every
 	// instant, even if the final rename below fails.
 	// Use a temp name ending in .tmp so .gitignore's *.tmp pattern matches.
-	backupActualPath := writeBackup(filepath.Dir(composeFilePath), filepath.Base(composeFilePath), file, info.Mode().Perm())
-	if backupActualPath == "" {
-		os.Remove(tempFilePath)
-		return fmt.Errorf("write backup failed")
+	backupActualPath, err := writeBackup(filepath.Dir(composeFilePath), filepath.Base(composeFilePath), file, info.Mode().Perm())
+	if err != nil {
+		return err
 	}
+
+	// Remove the backup temp file if it was not renamed into place.
+	// After a successful rename the removal is a harmless no-op.
+	defer func() { _ = os.Remove(backupActualPath) }()
+
 	// Atomically rename the backup over any existing .backup.
 	// The temp name ends in .tmp, matching .gitignore's *.tmp pattern.
 	if err := renameFile(backupActualPath, composeFilePath+".backup"); err != nil {
-		// The original file is preserved; no rollback needed since the backup
-		// was already atomically renamed. Remove temp files and return error.
-		os.Remove(tempFilePath)
 		return err
 	}
 
 	// Atomically rename the new temp file over the original.
 	if err := renameFile(tempFilePath, composeFilePath); err != nil {
-		// The original is preserved (the backup exists), no rollback needed.
-		// Remove temp files and return the error.
-		os.Remove(tempFilePath)
 		return err
 	}
+	finalRenamed = true
 
-	// Clean up the backup temp path (no-op since it was already renamed).
-	os.Remove(backupActualPath)
+	// Fsync the directory for durability (best-effort; some filesystems do not
+	// support directory fsync). Do not abort the edit if it fails.
+	_ = fsyncDir(filepath.Dir(composeFilePath)) // best effort: some filesystems do not support directory fsync
 	return nil
 }
 
@@ -153,48 +166,51 @@ func fsyncDir(dir string) error {
 
 // writeBackup copies the original file content to a temp file next to the
 // compose file, fsyncs, and returns the actual temp file path. The caller
-// is responsible for renaming it to <file>.backup. If it returns empty
-// string, an error has occurred and no temp file should be cleaned up by
-// the caller.
+// is responsible for renaming it to <file>.backup. On error, returns a
+// wrapped error and removes any temp file.
 //
 // The temp file name ends in .tmp so .gitignore's *.tmp pattern matches.
 // The backup is written with the original file's permissions and fsynced
 // for durability. Directory fsync is best-effort; failure does not abort.
-func writeBackup(dir string, base string, data []byte, perm os.FileMode) string {
+func writeBackup(dir string, base string, data []byte, perm os.FileMode) (string, error) {
 	// Create temp file with name ending in .tmp so .gitignore's *.tmp pattern matches.
-	tmpfile, err := os.CreateTemp(dir, base+".backup.*.tmp")
+	tmpfile, err := createTemp(dir, base+".backup.*.tmp")
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("write backup: %w", err)
 	}
 	tmpPath := tmpfile.Name()
 
+	// Close and remove the temp file on every error path. The second
+	// Close after a successful explicit Close is a harmless no-op.
+	committed := false
+	defer func() {
+		tmpfile.Close()
+		if !committed {
+			os.Remove(tmpPath)
+		}
+	}()
+
 	// Write the original data.
 	if _, err := tmpfile.Write(data); err != nil {
-		tmpfile.Close()
-		os.Remove(tmpPath)
-		return ""
+		return "", fmt.Errorf("write backup: %w", err)
 	}
 	// Set permissions to match the original file.
 	if err := tmpfile.Chmod(perm); err != nil {
-		tmpfile.Close()
-		os.Remove(tmpPath)
-		return ""
+		return "", fmt.Errorf("write backup: %w", err)
 	}
 	// Fsync the file and its directory for durability.
 	if err := tmpfile.Sync(); err != nil {
-		tmpfile.Close()
-		os.Remove(tmpPath)
-		return ""
+		return "", fmt.Errorf("write backup: %w", err)
 	}
 	if err := tmpfile.Close(); err != nil {
-		os.Remove(tmpPath)
-		return ""
+		return "", fmt.Errorf("write backup: %w", err)
 	}
 	// Fsync the directory for durability (best-effort; some filesystems do not
 	// support directory fsync). Do not abort the edit if it fails.
-	if err := fsyncDir(dir); err != nil {
-	}
-	return tmpPath
+	_ = fsyncDir(dir) // best effort: some filesystems do not support directory fsync
+
+	committed = true
+	return tmpPath, nil
 }
 
 // writeTempFile encodes node into a new temp file next to path, using the
