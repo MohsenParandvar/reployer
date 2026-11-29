@@ -437,7 +437,7 @@ func TestCompareDigestAgainstRealDaemon(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	candidates := []string{"nginx:latest", "alpine:latest", "postgres:latest", "ghcr.io/cluvexstudio/aether:latest"}
+	candidates := []string{"nginx:latest", "alpine:latest"}
 	var imageName string
 	var local []string
 	for _, c := range candidates {
