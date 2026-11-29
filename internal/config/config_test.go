@@ -298,7 +298,6 @@ func TestLoadValidConfigStillWorks(t *testing.T) {
 	}
 }
 
-
 // TestValidateRejectsNonPositiveInterval validates that Validate() rejects
 // non-positive interval_seconds values.
 func TestValidateRejectsNonPositiveInterval(t *testing.T) {
@@ -371,6 +370,7 @@ func TestValidateServiceProblems(t *testing.T) {
 			if !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("error must contain %q, got %q", tt.want, err)
 			}
+			// Every message must carry the service index.
 			if !strings.Contains(err.Error(), "services[0]") {
 				t.Errorf("error must contain the service index, got %q", err)
 			}
@@ -426,7 +426,7 @@ func TestValidateReturnsAllProblemsAtOnce(t *testing.T) {
 // loader and validation rules (paths in the example are repo-root
 // relative, so run from the repo root).
 func TestLoadExampleConfig(t *testing.T) {
-	t.Chdir("../../..")
+	t.Chdir("../..")
 
 	cfg, err := Load("configs/config-example.yml")
 	if err != nil {
@@ -469,8 +469,6 @@ func withFile(s Service, file string) Service {
 	return s
 }
 
-
-
 // TestLoadAbsoluteSpecFile verifies that spec.file absolute paths validate
 // regardless of the working directory. This documents that reployer resolves
 // spec.file relative to the process working directory, so absolute paths work
@@ -483,7 +481,10 @@ func TestLoadAbsoluteSpecFile(t *testing.T) {
 	}
 
 	// Config with absolute spec.file path
-	absPath := filepath.Abs(composePath)
+	absPath, err := filepath.Abs(composePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	configBody := fmt.Sprintf(`interval_seconds: 10
 
 services:
@@ -504,14 +505,7 @@ services:
 	}
 
 	// Change working directory to temp dir; absolute path should still work
-	oldDir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chdir(oldDir) }()
+	t.Chdir(dir)
 
 	cfg, err := Load(configPath)
 	if err != nil {
@@ -564,18 +558,11 @@ services:
 	}
 
 	// Change to a different directory
-	originalDir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chdir(originalDir) }()
+	t.Chdir(t.TempDir())
 
 	// Now try to load the config - relative spec.file should fail since
-	# the compose file no longer exists relative to the new working directory
-	_, err = Load(configPath)
+	// the compose file no longer exists relative to the new working directory
+	_, err := Load(configPath)
 	if err == nil {
 		t.Fatal("expected Load() to fail for relative spec.file after chdir")
 	}
