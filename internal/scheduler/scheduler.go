@@ -24,7 +24,7 @@ func (s *Scheduler) Run(ctx context.Context, job func(context.Context) error, lo
 
 	// first run (immediate)
 	if err := job(ctx); err != nil {
-		if errors.Is(err, errs.ErrDockerDeamon) {
+		if errors.Is(err, errs.ErrDockerDaemon) {
 			return err
 		}
 	}
@@ -33,7 +33,7 @@ func (s *Scheduler) Run(ctx context.Context, job func(context.Context) error, lo
 		select {
 		case <-ticker.C:
 			if err := job(ctx); err != nil {
-				if errors.Is(err, errs.ErrDockerDeamon) {
+				if errors.Is(err, errs.ErrDockerDaemon) {
 					return err
 				}
 				logger.Warn(err.Error())

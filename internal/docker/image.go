@@ -2,13 +2,20 @@ package docker
 
 import (
 	"context"
-	"errors"
+	"fmt"
 
 	"github.com/MohsenParandvar/reployer/internal/errs"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/daemon"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
+
+// wrapDockerDaemonError wraps err with the errs.ErrDockerDaemon sentinel
+// instead of reassigning it, so errors.Is keeps working on the result and the
+// package-level sentinel keeps its original text.
+func wrapDockerDaemonError(err error) error {
+	return fmt.Errorf("%w: %v", errs.ErrDockerDaemon, err)
+}
 
 func GetLocalImageDigest(imageName string) (string, error) {
 	ref, err := name.ParseReference(imageName)
@@ -18,8 +25,7 @@ func GetLocalImageDigest(imageName string) (string, error) {
 
 	localImage, err := daemon.Image(ref)
 	if err != nil {
-		errs.ErrDockerDeamon = errors.New(err.Error())
-		return "", errs.ErrDockerDeamon
+		return "", wrapDockerDaemonError(err)
 	}
 
 	localDigest, err := localImage.ConfigName()
