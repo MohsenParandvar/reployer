@@ -1,0 +1,8 @@
+# Backups and temp files created when reployer rewrites compose files
+*.backup
+*.tmp
+
+# Built binaries
+/reployer
+/reployer.exe
+/cmd/cmd

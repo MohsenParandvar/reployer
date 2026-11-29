@@ -14,6 +14,7 @@ var (
 	ErrInvalidImageNode        = errors.New("Invalid image node")
 	ErrEmptyImage              = errors.New("Empty image")
 	ErrDigestImageNotSupported = errors.New("Image digest not supported")
+	ErrEmptyTag                = errors.New("Empty tag")
 	ErrRollBackFailed          = errors.New("Rollback failed")
 	ErrCantGetContainerId      = errors.New("Can'not get container id")
 )

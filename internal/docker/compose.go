@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/MohsenParandvar/reployer/internal/errs"
@@ -83,6 +84,11 @@ func ChangeServiceTag(composeFilePath string, serviceName string, tag string) er
 		return err
 	}
 
+	info, err := os.Stat(composeFilePath)
+	if err != nil {
+		return err
+	}
+
 	var node yaml.Node
 	if err := yaml.Unmarshal(file, &node); err != nil {
 		return err
@@ -92,44 +98,79 @@ func ChangeServiceTag(composeFilePath string, serviceName string, tag string) er
 		return err
 	}
 
-	tempFilePath := composeFilePath + ".tmp"
-	defer os.Remove(tempFilePath)
-
-	tempFile, err := os.Create(tempFilePath)
+	// Encode into a temp file in the same directory (required for an
+	// atomic rename), preserving the original permissions, fsync'ed and
+	// closed before the swap.
+	tempFilePath, err := writeTempFile(composeFilePath, &node, info.Mode().Perm())
 	if err != nil {
 		return err
 	}
+	// Remove the temp file on every path; after a successful rename this
+	// is a no-op.
+	defer os.Remove(tempFilePath)
 
-	encoder := yaml.NewEncoder(tempFile)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(&node); err != nil {
-		encoder.Close()
-		return err
-	}
-
-	if err := encoder.Close(); err != nil {
-		return err
-	}
-
-	if err := tempFile.Close(); err != nil {
-		return err
-	}
-
-	// Make backup from original file
+	// Make backup from original file, overwriting any previous backup.
 	if err := os.Rename(composeFilePath, composeFilePath+".backup"); err != nil {
 		return err
 	}
 
-	// Rename the temp file to target file
-	// and rollback original file if failed
+	// Rename the temp file to target file (atomic, same directory)
+	// and restore the original file if that fails.
 	if err := os.Rename(tempFilePath, composeFilePath); err != nil {
-		if err := os.Rename(composeFilePath+".backup", composeFilePath); err != nil {
+		if rerr := os.Rename(composeFilePath+".backup", composeFilePath); rerr != nil {
 			return errs.ErrRollBackFailed
 		}
 		return err
 	}
 
 	return nil
+}
+
+// writeTempFile encodes node into a new temp file next to path, using the
+// given permissions, and returns the temp file's path. The file is closed
+// before returning; on any error it is closed and removed.
+func writeTempFile(path string, node *yaml.Node, perm os.FileMode) (string, error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+
+	// Close and remove the temp file on every error path. The second
+	// Close after a successful explicit Close is a harmless no-op.
+	committed := false
+	defer func() {
+		tmp.Close()
+		if !committed {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		return "", err
+	}
+
+	encoder := yaml.NewEncoder(tmp)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(node); err != nil {
+		encoder.Close()
+		return "", err
+	}
+	if err := encoder.Close(); err != nil {
+		return "", err
+	}
+
+	// fsync before rename so the new file is durable on disk.
+	if err := tmp.Sync(); err != nil {
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+
+	committed = true
+	return tmpPath, nil
 }
 
 func SetServiceImage(node *yaml.Node, serviceName string, tag string) error {
@@ -176,16 +217,21 @@ func SetServiceImage(node *yaml.Node, serviceName string, tag string) error {
 		return errs.ErrDigestImageNotSupported
 	}
 
-	splittedImage := strings.LastIndex(image.Value, ":")
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return errs.ErrEmptyTag
+	}
+
+	// Only a ':' after the last '/' starts a tag; a ':' before it belongs
+	// to a registry with a port (e.g. localhost:5000/app).
+	base := image.Value
+	if i := strings.LastIndex(image.Value, ":"); i > strings.LastIndex(image.Value, "/") {
+		base = image.Value[:i]
+	}
 
 	image.Kind = yaml.ScalarNode
 	image.Tag = "!!str"
-
-	if splittedImage == -1 {
-		image.Value = image.Value + ":" + tag
-	} else {
-		image.Value = image.Value[:splittedImage+1] + tag
-	}
+	image.Value = base + ":" + tag
 
 	return nil
 }
