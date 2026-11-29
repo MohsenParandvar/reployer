@@ -14,9 +14,10 @@ import (
 // Function variables so tests can stub the docker layer without a running
 // Docker daemon.
 var (
-	deployComposeService = docker.DeployComposeService
-	changeServiceTag     = docker.ChangeServiceTag
-	checkContainerHealth = docker.CheckContainerHealth
+	deployComposeService      = docker.DeployComposeService
+	forceDeployComposeService = docker.ForceDeployComposeService
+	changeServiceTag          = docker.ChangeServiceTag
+	checkContainerHealth      = docker.CheckContainerHealth
 )
 
 type Engine struct {
@@ -79,7 +80,7 @@ func (e *Engine) ManualDeploy(ctx context.Context, serviceName string, tag strin
 				e.log.Info("Image tag changed", "service", serviceName, "tag", tag)
 			}
 
-			if err := deployComposeService(ctx, service, e.log); err != nil {
+			if err := forceDeployComposeService(ctx, service, e.log); err != nil {
 				return err
 			}
 			e.log.Info("Image deployed", "service", serviceName)
