@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -22,7 +24,24 @@ func Load(configPath string) (*Config, error) {
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 	if err := dec.Decode(&conf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("config %s is empty", configPath)
+		}
 		return nil, fmt.Errorf("decode config %s: %w", configPath, err)
+	}
+
+	// Check for a second document in the file. Decode again and require
+	// io.EOF. If the second decode succeeds (second document exists) or
+	// returns a non-EOF error, the file has multiple documents.
+	if err := dec.Decode(&conf); err != nil {
+		if errors.Is(err, io.EOF) {
+			// Only one document - fine, fall through.
+		} else {
+			return nil, fmt.Errorf("config %s has multiple documents: %w", configPath, err)
+		}
+	} else {
+		// Decode succeeded, meaning a second document exists.
+		return nil, fmt.Errorf("config %s has multiple documents", configPath)
 	}
 
 	// time.NewTicker panics on non-positive intervals; an omitted value
