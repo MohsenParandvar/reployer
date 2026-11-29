@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 
 	"github.com/MohsenParandvar/reployer/internal/errs"
 	cerrdefs "github.com/containerd/errdefs"
@@ -13,11 +15,13 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
-// Function variables so tests can stub the docker daemon calls without a
-// running Docker daemon.
+// Function variables so tests can stub the docker daemon and registry calls
+// without a running Docker daemon or network access.
 var (
-	dockerPing    = pingDockerDaemon
-	dockerInspect = inspectLocalImage
+	dockerPing            = pingDockerDaemon
+	dockerInspect         = inspectLocalImage
+	fetchLocalRepoDigests = GetLocalRepoDigests
+	fetchRemoteDigest     = GetRemoteImageDigest
 )
 
 // wrapDockerDaemonError wraps err with the errs.ErrDockerDaemon sentinel
@@ -80,22 +84,26 @@ func classifyLocalImageError(err error, imageName string) error {
 	}
 }
 
-func GetLocalImageDigest(ctx context.Context, imageName string) (string, error) {
+// GetLocalRepoDigests returns the repo digests docker recorded for the image
+// (e.g. "nginx@sha256:..."). After a pull these hold the manifest (or index,
+// for multi-arch images) digest from the registry, which is what
+// remote.Head reports, so they are directly comparable.
+func GetLocalRepoDigests(ctx context.Context, imageName string) ([]string, error) {
 	ref, err := name.ParseReference(imageName)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	if err := ensureDockerDaemon(ctx); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	insp, err := dockerInspect(ctx, ref.String())
 	if err != nil {
-		return "", classifyLocalImageError(err, imageName)
+		return nil, classifyLocalImageError(err, imageName)
 	}
 
-	return insp.ID, nil
+	return insp.RepoDigests, nil
 }
 
 func GetRemoteImageDigest(ctx context.Context, imageName string) (string, error) {
@@ -112,8 +120,16 @@ func GetRemoteImageDigest(ctx context.Context, imageName string) (string, error)
 	return remoteImage.Digest.String(), nil
 }
 
-func CompareDigest(ctx context.Context, imageName string) (bool, error) {
-	li, err := GetLocalImageDigest(ctx, imageName)
+// CompareDigest reports whether the local image for imageName is up to date
+// with the registry: true when the remote digest is recorded in the image's
+// RepoDigests for the same repository.
+func CompareDigest(ctx context.Context, imageName string, logger *slog.Logger) (bool, error) {
+	ref, err := name.ParseReference(imageName)
+	if err != nil {
+		return false, err
+	}
+
+	localRepoDigests, err := fetchLocalRepoDigests(ctx, imageName)
 	if err != nil {
 		if errors.Is(err, errs.ErrImageNotFound) {
 			// The image was never pulled locally: it needs to be deployed.
@@ -127,10 +143,94 @@ func CompareDigest(ctx context.Context, imageName string) (bool, error) {
 		return false, err
 	}
 
-	ri, err := GetRemoteImageDigest(ctx, imageName)
+	if len(localRepoDigests) == 0 {
+		// Locally built or never pulled from a registry: docker recorded no
+		// repo digest, so the image cannot be proven current. Treat it as
+		// needing an update; the redeploy only happens when the service's
+		// update_policy allows it.
+		if logger != nil {
+			logger.Warn("image has no repo digests (locally built or never pulled from a registry); treating as needs update",
+				"image", imageName, "update_policy", "only policies that allow updates will redeploy")
+		}
+		return false, nil
+	}
+
+	remoteDigest, err := fetchRemoteDigest(ctx, imageName)
 	if err != nil {
 		return false, err
 	}
 
-	return li == ri, nil
+	return digestsMatch(localRepoDigests, remoteDigest, ref.Context().Name()), nil
+}
+
+// digestsMatch reports whether remoteDigest is one of the local repo digests
+// recorded for the same repository. localRepoDigests entries look like
+// "name@sha256:..."; repo is a repository without a tag
+// (e.g. "index.docker.io/library/nginx", "localhost:5000/app").
+func digestsMatch(localRepoDigests []string, remoteDigest, repo string) bool {
+	remoteDigest = strings.TrimSpace(remoteDigest)
+	if remoteDigest == "" {
+		return false
+	}
+
+	want := canonicalRepo(repo)
+	if want == "" {
+		return false
+	}
+
+	for _, rd := range localRepoDigests {
+		name, digest, ok := strings.Cut(strings.TrimSpace(rd), "@")
+		if !ok || name == "" || digest != remoteDigest {
+			continue
+		}
+		if canonicalRepo(name) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalRepo normalizes a repository name for comparison:
+// lowercase, no tag, registry defaults to docker.io, "index.docker.io" is
+// treated as docker.io and official single-component names get "library/".
+func canonicalRepo(repo string) string {
+	repo = strings.ToLower(strings.TrimSpace(repo))
+	if repo == "" {
+		return ""
+	}
+
+	// Strip a tag ("nginx:1.0") or digest suffix if present.
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		repo = repo[:i]
+	}
+	if i := strings.Index(repo, "@"); i != -1 {
+		repo = repo[:i]
+	}
+	if repo == "" {
+		return ""
+	}
+
+	registry, rest, ok := strings.Cut(repo, "/")
+	if !ok {
+		// Official image name without registry, e.g. "nginx".
+		return "docker.io/library/" + registry
+	}
+	if !isRegistryHost(registry) {
+		// Path on docker hub, e.g. "org/app" or "library/nginx".
+		return "docker.io/" + repo
+	}
+
+	if registry == "index.docker.io" {
+		registry = "docker.io"
+	}
+	if registry == "docker.io" && !strings.Contains(rest, "/") {
+		rest = "library/" + rest
+	}
+	return registry + "/" + rest
+}
+
+// isRegistryHost reports whether the first path component of a repository
+// looks like a registry (contains a dot or a colon, or is "localhost").
+func isRegistryHost(s string) bool {
+	return s == "localhost" || strings.ContainsAny(s, ".:")
 }

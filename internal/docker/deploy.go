@@ -37,7 +37,7 @@ func DeployComposeService(ctx context.Context, service config.Service, logger *s
 	}
 
 	if csName, csExists := composeServices[service.Name]; csExists {
-		digestMatch, err := CompareDigest(ctx, csName)
+		digestMatch, err := CompareDigest(ctx, csName, logger)
 		if err != nil {
 			return err
 		}
