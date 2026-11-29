@@ -174,6 +174,41 @@ func TestCheckUnknownDeployer(t *testing.T) {
 	}
 }
 
+// TestManualDeployWarnsRollbackIsMonitoringOnly verifies the rollback
+// config only reports container status and that this is clearly warned
+// about instead of implying a rollback happens.
+func TestManualDeployWarnsRollbackIsMonitoringOnly(t *testing.T) {
+	svc := testService("web", config.DeployerCompose, config.PolicyUpdate)
+	svc.Rollback.Enabled = true
+	cfg := &config.Config{Services: []config.Service{svc}}
+
+	stubDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+		return nil
+	})
+	origHealth := checkContainerHealth
+	t.Cleanup(func() { checkContainerHealth = origHealth })
+	checkContainerHealth = func(context.Context, string, string) (string, error) {
+		return "running", nil
+	}
+
+	var buf bytes.Buffer
+	if err := New(cfg, testLogger(&buf)).ManualDeploy(context.Background(), "web", ""); err != nil {
+		t.Fatalf("ManualDeploy() = %v, want nil", err)
+	}
+
+	msg := buf.String()
+	if !strings.Contains(msg, "rollback.enabled") {
+		t.Errorf("expected a rollback warning, got %q", msg)
+	}
+	if !strings.Contains(msg, "not implemented") {
+		t.Errorf("warning must state rollback is not implemented, got %q", msg)
+	}
+	// The container status must still be reported.
+	if !strings.Contains(msg, "running") {
+		t.Errorf("expected the container status to be reported, got %q", msg)
+	}
+}
+
 func TestCheckRejectsUnknownUpdatePolicy(t *testing.T) {
 	cfg := &config.Config{Services: []config.Service{
 		testService("a", config.DeployerCompose, "stop"),

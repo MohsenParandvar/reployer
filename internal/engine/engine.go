@@ -85,7 +85,8 @@ func (e *Engine) ManualDeploy(ctx context.Context, serviceName string, tag strin
 			e.log.Info("Image deployed", "service", serviceName)
 
 			if service.Rollback.Enabled {
-				e.log.Info("Rollback is enabled, waiting for container status...", "service", serviceName)
+				e.log.Warn("rollback.enabled is monitoring only and not implemented yet: container status will be reported, no rollback will happen",
+					"service", serviceName)
 
 				containerStatus, err := checkContainerHealth(ctx, service.Spec.File, serviceName)
 
