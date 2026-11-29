@@ -297,3 +297,174 @@ func TestLoadValidConfigStillWorks(t *testing.T) {
 		t.Errorf("rollback = %+v", s.Rollback)
 	}
 }
+
+
+// TestValidateRejectsNonPositiveInterval validates that Validate() rejects
+// non-positive interval_seconds values.
+func TestValidateRejectsNonPositiveInterval(t *testing.T) {
+	for _, v := range []int{0, -1} {
+		cfg := &Config{IntervalSeconds: v}
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("Validate() with interval %d = nil, want error", v)
+		}
+		if err != nil && !strings.Contains(err.Error(), "interval_seconds") {
+			t.Errorf("error must mention interval_seconds, got %q", err)
+		}
+	}
+}
+
+// TestValidateServiceProblems validates that service-level validation catches
+// every problem in a single service, reporting all problems at once.
+func TestValidateServiceProblems(t *testing.T) {
+	missingCompose := filepath.Join(t.TempDir(), "no-such-compose.yml")
+
+	tests := []struct {
+		name    string
+		service Service
+		want    string
+	}{
+		{
+			name:    "missing name",
+			service: validService(""),
+			want:    "name must not be empty",
+		},
+		{
+			name:    "empty deployer",
+			service: withDeployer(validService("web"), ""),
+			want:    `deployer must be "compose"`,
+		},
+		{
+			name:    "unsupported deployer",
+			service: withDeployer(validService("web"), "kubernetes"),
+			want:    `deployer must be "compose"`,
+		},
+		{
+			name:    "empty update_policy",
+			service: withPolicy(validService("web"), ""),
+			want:    `update_policy must be set to "update"`,
+		},
+		{
+			name:    "unsupported update_policy",
+			service: withPolicy(validService("web"), "stop"),
+			want:    `update_policy must be set to "update"`,
+		},
+		{
+			name:    "empty spec.file",
+			service: withFile(validService("web"), ""),
+			want:    "spec.file must not be empty",
+		},
+		{
+			name:    "spec.file does not exist",
+			service: withFile(validService("web"), missingCompose),
+			want:    "spec.file",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &Config{IntervalSeconds: 10, Services: []Service{tt.service}}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatal("Validate() = nil, want error")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error must contain %q, got %q", tt.want, err)
+			}
+			if !strings.Contains(err.Error(), "services[0]") {
+				t.Errorf("error must contain the service index, got %q", err)
+			}
+		})
+	}
+}
+
+// TestValidateDuplicateNames validates that duplicate service names are rejected.
+func TestValidateDuplicateNames(t *testing.T) {
+	cfg := &Config{
+		IntervalSeconds: 10,
+		Services: []Service{
+			validService("web"),
+			validService("web"),
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil for duplicate names, want error")
+	}
+	if !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("error must report the duplicate, got %q", err)
+	}
+}
+
+// TestValidateReturnsAllProblemsAtOnce verifies every invalid service is
+// reported in a single error, not just the first one.
+func TestValidateReturnsAllProblemsAtOnce(t *testing.T) {
+	cfg := &Config{
+		IntervalSeconds: 10,
+		Services: []Service{
+			withDeployer(validService("a"), "bogus"),
+			withPolicy(validService("b"), ""),
+			withFile(validService("c"), ""),
+		},
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil, want error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"services[0]", "services[1]", "services[2]"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error must mention %s, got %q", want, msg)
+		}
+	}
+	if n := strings.Count(msg, "services["); n < 3 {
+		t.Errorf("want at least 3 problems, got %d: %q", n, msg)
+	}
+}
+
+// TestLoadExampleConfig keeps configs/config-example.yml in sync with the
+// loader and validation rules (paths in the example are repo-root
+// relative, so run from the repo root).
+func TestLoadExampleConfig(t *testing.T) {
+	t.Chdir("../../..")
+
+	cfg, err := Load("configs/config-example.yml")
+	if err != nil {
+		t.Fatalf("example config must be valid: %v", err)
+	}
+	if len(cfg.Services) != 1 {
+		t.Fatalf("len(Services) = %d, want 1", len(cfg.Services))
+	}
+	if cfg.Services[0].Name != "web" {
+		t.Errorf("service name = %q, want %q (must match the compose example's service key)", cfg.Services[0].Name, "web")
+	}
+}
+
+// validService returns a valid Service with the given name.
+func validService(name string) Service {
+	return Service{
+		Name:     name,
+		Image:    "nginx",
+		Deployer: DeployerCompose,
+		Policy:   PolicyUpdate,
+		Spec:     Spec{File: "compose.yml"},
+	}
+}
+
+// withDeployer returns a Service with the given deployer.
+func withDeployer(s Service, deployer string) Service {
+	s.Deployer = deployer
+	return s
+}
+
+// withPolicy returns a Service with the given policy.
+func withPolicy(s Service, policy string) Service {
+	s.Policy = policy
+	return s
+}
+
+// withFile returns a Service with the given spec file.
+func withFile(s Service, file string) Service {
+	s.Spec.File = file
+	return s
+}
