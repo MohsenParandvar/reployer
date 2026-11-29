@@ -106,7 +106,9 @@ Update a specific service manually:
 ./reployer -config config.yml -update -service web
 ```
 
-This command updates the service using the current image tag.
+This command does NOT compare digests; it always runs `docker compose pull <service>` followed by `docker compose up -d <service>` (the container is only recreated if the image or the configuration changed).
+
+---
 
 ---
 
@@ -123,8 +125,7 @@ This command:
 1. Rewrites the service's `image` tag in the compose file (e.g. `nginx:1.25`
    becomes `nginx:latest`; a previous backup is kept next to the file as
    `<compose-file>.backup`)
-2. Pulls the new image
-3. Redeploys the container
+2. Always runs `docker compose pull <service>` followed by `docker compose up -d <service>`
 
 ---
 
