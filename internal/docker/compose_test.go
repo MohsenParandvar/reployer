@@ -86,6 +86,37 @@ func TestSetServiceImage(t *testing.T) {
 	}
 }
 
+func TestGetComposeServices(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker-compose.yml")
+	body := `services:
+  web:
+    image: nginx:1.25
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: mydb
+`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	images, err := GetComposeServices(path)
+	if err != nil {
+		t.Fatalf("GetComposeServices() = %v", err)
+	}
+	if len(images) != 2 {
+		t.Fatalf("images = %v, want 2 entries", images)
+	}
+	if images["web"] != "nginx:1.25" || images["db"] != "postgres:16" {
+		t.Errorf("images = %v", images)
+	}
+
+	if _, err := GetComposeServices(filepath.Join(dir, "missing.yml")); err == nil {
+		t.Error("expected an error for a missing compose file")
+	}
+}
+
 func TestSetServiceImageMissingService(t *testing.T) {
 	node := nodeFrom(t, "services:\n  db:\n    image: postgres:16\n")
 
