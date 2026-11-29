@@ -30,17 +30,11 @@ func Load(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("decode config %s: %w", configPath, err)
 	}
 
-	// Check for a second document in the file. Decode again and require
-	// io.EOF. If the second decode succeeds (second document exists) or
-	// returns a non-EOF error, the file has multiple documents.
-	if err := dec.Decode(&conf); err != nil {
-		if errors.Is(err, io.EOF) {
-			// Only one document - fine, fall through.
-		} else {
-			return nil, fmt.Errorf("config %s has multiple documents: %w", configPath, err)
-		}
-	} else {
-		// Decode succeeded, meaning a second document exists.
+	// Check for a second document in the file. Decode again into a
+	// throwaway yaml.Node so an extra document can never modify the loaded config.
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		// A second document exists.
 		return nil, fmt.Errorf("config %s has multiple documents", configPath)
 	}
 

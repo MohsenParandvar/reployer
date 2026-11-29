@@ -55,7 +55,7 @@ services:
 | `image` | Image reference checked against the registry |
 | `deployer` | Deployment mechanism; only `compose` is supported |
 | `update_policy` | What to do when a newer image is found; only `update` is supported and it must be set explicitly (an empty value is rejected) |
-| `spec.file` | Path to the compose file; must not be empty and must exist |
+| `spec.file` | Path to the compose file; must not be empty and must exist. Relative paths are resolved against the directory where reployer is started, so use absolute paths for a systemd/Docker setup. |
 | `rollback.enabled` | **Monitoring only / not implemented yet.** When `true`, reployer reports the container status after a manual deploy; it does not roll back |
 | `rollback.timeout` | Reserved for the future rollback feature; currently unused |
 

@@ -113,7 +113,7 @@ func GetRemoteImageDigest(ctx context.Context, imageName string) (string, error)
 		return "", err
 	}
 
-	remoteImage, err := remote.Head(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
+	remoteImage, err := remote.Head(ref, remoteOptions(ctx)...)
 	if err != nil {
 		return "", err
 	}
@@ -163,7 +163,7 @@ func CompareDigest(ctx context.Context, imageName string, logger *slog.Logger) (
 		// update_policy allows it.
 		if logger != nil {
 			logger.Warn("image has no repo digests (locally built or never pulled from a registry); treating as needs update",
-				"image", imageName, "update_policy", "only policies that allow updates will redeploy")
+				"image", imageName)
 		}
 		return false, nil
 	}

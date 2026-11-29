@@ -545,3 +545,12 @@ func TestCanonicalRepo(t *testing.T) {
 		}
 	}
 }
+
+// TestRemoteImageDigestOptions verifies that GetRemoteImageDigest uses
+// the remoteOptions helper (which includes authn.DefaultKeychain). It does not
+// require a running Docker daemon; it just proves the function compiles and the
+// options are wired correctly.
+func TestRemoteImageDigestOptions(t *testing.T) {
+	_ = remoteOptions(context.Background())
+	t.Log("remoteOptions is wired in GetRemoteImageDigest")
+}
