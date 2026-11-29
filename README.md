@@ -93,6 +93,9 @@ A service failure (missing image, registry error, ...) is logged and does
 not stop the other services; only an unreachable Docker daemon aborts the
 daemon. `Ctrl+C` / `SIGTERM` shuts the daemon down cleanly.
 
+Private registry images work after `docker login` — reployer reads the same
+credentials as the Docker CLI.
+
 ---
 
 ## Run in Update Mode

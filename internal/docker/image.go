@@ -11,6 +11,7 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	dockerimage "github.com/docker/docker/api/types/image"
 	dockerclient "github.com/docker/docker/client"
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
@@ -112,12 +113,24 @@ func GetRemoteImageDigest(ctx context.Context, imageName string) (string, error)
 		return "", err
 	}
 
-	remoteImage, err := remote.Head(ref, remote.WithContext(ctx))
+	remoteImage, err := remote.Head(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	if err != nil {
 		return "", err
 	}
 
 	return remoteImage.Digest.String(), nil
+}
+
+// remoteOptions returns the default remote options that include authentication
+// from the Docker credential store (~/.docker/config.json or DOCKER_CONFIG).
+// This enables reployer to pull digests from private registries where the user
+// has previously run `docker login`. The keychain falls back to anonymous access
+// when no credentials are configured.
+func remoteOptions(ctx context.Context) []remote.Option {
+	return []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithAuthFromKeychain(authn.DefaultKeychain),
+	}
 }
 
 // CompareDigest reports whether the local image for imageName is up to date
