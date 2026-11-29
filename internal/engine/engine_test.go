@@ -22,6 +22,24 @@ func stubDeploy(t *testing.T, deploy func(context.Context, config.Service, *slog
 	deployComposeService = deploy
 }
 
+// stubForceDeploy replaces the manual (force) deploy function variable for
+// the duration of a test.
+func stubForceDeploy(t *testing.T, deploy func(context.Context, config.Service, *slog.Logger) error) {
+	t.Helper()
+	orig := forceDeployComposeService
+	t.Cleanup(func() { forceDeployComposeService = orig })
+	forceDeployComposeService = deploy
+}
+
+// stubChangeTag replaces the compose tag rewrite function variable for the
+// duration of a test.
+func stubChangeTag(t *testing.T, change func(file, service, tag string) error) {
+	t.Helper()
+	orig := changeServiceTag
+	t.Cleanup(func() { changeServiceTag = orig })
+	changeServiceTag = change
+}
+
 func testService(name, deployer, policy string) config.Service {
 	return config.Service{
 		Name:     name,
@@ -182,7 +200,7 @@ func TestManualDeployWarnsRollbackIsMonitoringOnly(t *testing.T) {
 	svc.Rollback.Enabled = true
 	cfg := &config.Config{Services: []config.Service{svc}}
 
-	stubDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+	stubForceDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
 		return nil
 	})
 	origHealth := checkContainerHealth
@@ -206,6 +224,122 @@ func TestManualDeployWarnsRollbackIsMonitoringOnly(t *testing.T) {
 	// The container status must still be reported.
 	if !strings.Contains(msg, "running") {
 		t.Errorf("expected the container status to be reported, got %q", msg)
+	}
+}
+
+// TestManualDeployAlwaysForceDeploys verifies ManualDeploy goes through the
+// digest-free force path and never through the digest-comparing daemon path.
+func TestManualDeployAlwaysForceDeploys(t *testing.T) {
+	cfg := &config.Config{Services: []config.Service{
+		testService("web", config.DeployerCompose, config.PolicyUpdate),
+	}}
+
+	daemonCalls := 0
+	forced := 0
+	stubDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+		daemonCalls++
+		return nil
+	})
+	stubForceDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+		forced++
+		return nil
+	})
+
+	var buf bytes.Buffer
+	if err := New(cfg, testLogger(&buf)).ManualDeploy(context.Background(), "web", ""); err != nil {
+		t.Fatalf("ManualDeploy() = %v, want nil", err)
+	}
+	if forced != 1 {
+		t.Errorf("force deploy called %d times, want 1", forced)
+	}
+	if daemonCalls != 0 {
+		t.Errorf("manual deploy must not use the digest-comparing daemon path (called %d times)", daemonCalls)
+	}
+	if !strings.Contains(buf.String(), "Image deployed") {
+		t.Errorf("expected a success log, got %q", buf.String())
+	}
+}
+
+// TestManualDeployChangesTagBeforeDeploy verifies the tag rewrite happens
+// before the deploy and that the success log is only written after both.
+func TestManualDeployChangesTagBeforeDeploy(t *testing.T) {
+	cfg := &config.Config{Services: []config.Service{
+		testService("web", config.DeployerCompose, config.PolicyUpdate),
+	}}
+
+	var order []string
+	stubChangeTag(t, func(file, service, tag string) error {
+		order = append(order, "tag:"+tag)
+		return nil
+	})
+	stubForceDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+		order = append(order, "deploy")
+		return nil
+	})
+
+	var buf bytes.Buffer
+	if err := New(cfg, testLogger(&buf)).ManualDeploy(context.Background(), "web", "1.25"); err != nil {
+		t.Fatalf("ManualDeploy() = %v, want nil", err)
+	}
+	if strings.Join(order, ",") != "tag:1.25,deploy" {
+		t.Errorf("call order = %v, want [tag:1.25 deploy]", order)
+	}
+	if !strings.Contains(buf.String(), "Image deployed") {
+		t.Errorf("expected a success log, got %q", buf.String())
+	}
+}
+
+// TestManualDeployTagFailurePreventsDeploy verifies a failing tag rewrite
+// aborts before any deploy happens and no success is logged.
+func TestManualDeployTagFailurePreventsDeploy(t *testing.T) {
+	boom := errors.New("cannot rewrite compose file")
+	cfg := &config.Config{Services: []config.Service{
+		testService("web", config.DeployerCompose, config.PolicyUpdate),
+	}}
+
+	stubChangeTag(t, func(file, service, tag string) error {
+		return boom
+	})
+	forced := 0
+	stubForceDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+		forced++
+		return nil
+	})
+
+	var buf bytes.Buffer
+	err := New(cfg, testLogger(&buf)).ManualDeploy(context.Background(), "web", "1.25")
+	if err == nil {
+		t.Fatal("ManualDeploy() must report the tag change failure")
+	}
+	if !errors.Is(err, boom) {
+		t.Errorf("errors.Is(%v, boom) = false, want true", err)
+	}
+	if forced != 0 {
+		t.Errorf("a failed tag change must prevent the deploy (called %d times)", forced)
+	}
+	if strings.Contains(buf.String(), "Image deployed") {
+		t.Errorf("nothing was deployed, but the log says so: %q", buf.String())
+	}
+}
+
+// TestManualDeployFailureIsNotLoggedAsSuccess verifies the success log is
+// only written when the deploy itself succeeded.
+func TestManualDeployFailureIsNotLoggedAsSuccess(t *testing.T) {
+	boom := errors.New("pull failed")
+	cfg := &config.Config{Services: []config.Service{
+		testService("web", config.DeployerCompose, config.PolicyUpdate),
+	}}
+	stubForceDeploy(t, func(context.Context, config.Service, *slog.Logger) error {
+		return boom
+	})
+
+	var buf bytes.Buffer
+	err := New(cfg, testLogger(&buf)).ManualDeploy(context.Background(), "web", "")
+	if !errors.Is(err, boom) {
+		t.Fatalf("errors.Is(%v, boom) = false, want true", err)
+	}
+	if strings.Contains(buf.String(), "Image deployed") {
+		t.Errorf("a failed deploy must not be logged as deployed: %q", buf.String())
 	}
 }
 

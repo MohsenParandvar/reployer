@@ -14,6 +14,13 @@ import (
 // chatty pull cannot flood the logs.
 const maxCommandOutput = 4096
 
+// Function variables so tests can observe the deploy steps without running
+// the docker CLI or a Docker daemon.
+var (
+	pullComposeImage = PullComposeImage
+	restartContainer = RestartContainer
+)
+
 // limitOutput trims surrounding whitespace and size-limits the combined
 // command output for inclusion in an error message.
 func limitOutput(out []byte) string {
@@ -56,6 +63,32 @@ func RestartContainer(ctx context.Context, composeFile string, serviceName strin
 	return nil
 }
 
+// executeComposeDeploy runs the shared deploy steps: docker compose pull
+// followed by docker compose up -d. up -d only recreates the container when
+// the image or the configuration changed, so running it unconditionally is
+// idempotent. The caller decides whether a deploy should happen at all.
+func executeComposeDeploy(ctx context.Context, service config.Service, imageName string, logger *slog.Logger) error {
+	logger.Info("Start Deploying", "service", service.Name)
+
+	if err := pullComposeImage(ctx, service.Spec.File, service.Name); err != nil {
+		return err
+	}
+
+	logger.Info("Image pulled from remote registry", "image", imageName, "service", service.Name)
+	logger.Info("Restarting container", "service", service.Name)
+
+	if err := restartContainer(ctx, service.Spec.File, service.Name); err != nil {
+		return err
+	}
+
+	logger.Info("Container restarted", "service", service.Name)
+	return nil
+}
+
+// DeployComposeService decides whether a service needs a redeploy and is used
+// by the daemon (Check): it compares the local image digest against the
+// registry and only pulls and runs up -d when they differ and the service's
+// update policy allows it. An up-to-date image is left untouched.
 func DeployComposeService(ctx context.Context, service config.Service, logger *slog.Logger) error {
 	composeServices, err := GetComposeServices(service.Spec.File)
 
@@ -63,33 +96,44 @@ func DeployComposeService(ctx context.Context, service config.Service, logger *s
 		return err
 	}
 
-	if csName, csExists := composeServices[service.Name]; csExists {
-		digestMatch, err := CompareDigest(ctx, csName, logger)
-		if err != nil {
-			return err
-		}
-
-		if !digestMatch {
-			logger.Info("New image found for", "service", service.Name, "update_policy", service.Policy)
-
-			if service.Policy == config.PolicyUpdate {
-				logger.Info("Start Deploying", "service", service.Name)
-
-				if err := PullComposeImage(ctx, service.Spec.File, service.Name); err != nil {
-					return err
-				}
-
-				logger.Info("Image pulled from remote registry", "image", csName, "service", service.Name)
-				logger.Info("Restarting container", "service", service.Name)
-
-				if err := RestartContainer(ctx, service.Spec.File, service.Name); err != nil {
-					return err
-				}
-
-				logger.Info("Container restarted", "service", service.Name)
-			}
-		}
+	imageName, csExists := composeServices[service.Name]
+	if !csExists {
+		return nil
 	}
 
-	return nil
+	digestMatch, err := CompareDigest(ctx, imageName, logger)
+	if err != nil {
+		return err
+	}
+
+	if digestMatch {
+		return nil
+	}
+
+	logger.Info("New image found for", "service", service.Name, "update_policy", service.Policy)
+
+	if service.Policy != config.PolicyUpdate {
+		return nil
+	}
+
+	return executeComposeDeploy(ctx, service, imageName, logger)
+}
+
+// ForceDeployComposeService always pulls the image and runs docker compose
+// up -d without comparing digests. It is used by ManualDeploy (-update): an
+// explicit update request must end with the container running the image
+// from the compose file, even when that image is already current locally.
+func ForceDeployComposeService(ctx context.Context, service config.Service, logger *slog.Logger) error {
+	composeServices, err := GetComposeServices(service.Spec.File)
+
+	if err != nil {
+		return err
+	}
+
+	imageName, csExists := composeServices[service.Name]
+	if !csExists {
+		return fmt.Errorf("service %q not found in compose file %s", service.Name, service.Spec.File)
+	}
+
+	return executeComposeDeploy(ctx, service, imageName, logger)
 }

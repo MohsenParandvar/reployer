@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/MohsenParandvar/reployer/internal/config"
 )
 
 func TestLimitOutput(t *testing.T) {
@@ -104,5 +109,144 @@ func TestPullComposeImageFailureIncludesOutput(t *testing.T) {
 	}
 	if !strings.Contains(msg, composeFile) {
 		t.Errorf("compose file path missing from %q (real docker error lost): %q", composeFile, msg)
+	}
+}
+
+// writeComposeFile writes body into a compose file in a temp dir and returns
+// its path.
+func writeComposeFile(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "docker-compose.yml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// stubDeploySteps replaces the pull and restart steps for the duration of a
+// test and returns a pointer to the ordered call log ("pull:<service>",
+// "up:<service>").
+func stubDeploySteps(t *testing.T) *[]string {
+	t.Helper()
+	origPull, origRestart := pullComposeImage, restartContainer
+	calls := new([]string)
+	t.Cleanup(func() { pullComposeImage, restartContainer = origPull, origRestart })
+
+	pullComposeImage = func(_ context.Context, _ string, service string) error {
+		*calls = append(*calls, "pull:"+service)
+		return nil
+	}
+	restartContainer = func(_ context.Context, _ string, service string) error {
+		*calls = append(*calls, "up:"+service)
+		return nil
+	}
+	return calls
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func testComposeService(file, name string) config.Service {
+	return config.Service{
+		Name:     name,
+		Deployer: config.DeployerCompose,
+		Policy:   config.PolicyUpdate,
+		Spec:     config.Spec{File: file},
+	}
+}
+
+// TestForceDeployComposeServiceAlwaysPullsAndUps pins the manual (-update)
+// behavior: even when the local image already matches the registry digest,
+// the digest comparison is skipped and pull + up -d always run.
+func TestForceDeployComposeServiceAlwaysPullsAndUps(t *testing.T) {
+	file := writeComposeFile(t, "services:\n  web:\n    image: nginx:latest\n")
+
+	var compared []string
+	stubCompare(t,
+		func(_ context.Context, image string) ([]string, error) {
+			compared = append(compared, "local:"+image)
+			return []string{"index.docker.io/library/nginx@sha256:abc"}, nil
+		},
+		func(_ context.Context, image string) (string, error) {
+			compared = append(compared, "remote:"+image)
+			return "sha256:abc", nil
+		},
+	)
+	calls := stubDeploySteps(t)
+
+	err := ForceDeployComposeService(context.Background(), testComposeService(file, "web"), discardLogger())
+	if err != nil {
+		t.Fatalf("ForceDeployComposeService() = %v, want nil", err)
+	}
+	if len(compared) != 0 {
+		t.Errorf("manual deploy must not compare digests, but compared %v", compared)
+	}
+	if got := strings.Join(*calls, ","); got != "pull:web,up:web" {
+		t.Errorf("deploy steps = %q, want %q", got, "pull:web,up:web")
+	}
+}
+
+// TestForceDeployComposeServiceUnknownService verifies a service that is not
+// in the compose file fails loudly instead of pretending a deploy happened.
+func TestForceDeployComposeServiceUnknownService(t *testing.T) {
+	file := writeComposeFile(t, "services:\n  db:\n    image: postgres:16\n")
+	calls := stubDeploySteps(t)
+
+	err := ForceDeployComposeService(context.Background(), testComposeService(file, "web"), discardLogger())
+	if err == nil {
+		t.Fatal("expected an error for a service missing from the compose file")
+	}
+	if !strings.Contains(err.Error(), "web") {
+		t.Errorf("error must name the missing service, got %q", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("nothing must run for a missing service, got %v", *calls)
+	}
+}
+
+// TestDeployComposeServiceSkipsWhenDigestMatches pins the daemon behavior:
+// an up-to-date image must not be pulled or restarted.
+func TestDeployComposeServiceSkipsWhenDigestMatches(t *testing.T) {
+	file := writeComposeFile(t, "services:\n  web:\n    image: nginx:latest\n")
+	stubCompare(t,
+		func(context.Context, string) ([]string, error) {
+			return []string{"index.docker.io/library/nginx@sha256:abc"}, nil
+		},
+		func(context.Context, string) (string, error) {
+			return "sha256:abc", nil
+		},
+	)
+	calls := stubDeploySteps(t)
+
+	err := DeployComposeService(context.Background(), testComposeService(file, "web"), discardLogger())
+	if err != nil {
+		t.Fatalf("DeployComposeService() = %v, want nil", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("an up-to-date image must not be redeployed, got %v", *calls)
+	}
+}
+
+// TestDeployComposeServiceDeploysWhenDigestMismatches verifies the daemon
+// pulls and restarts when the local image is behind the registry.
+func TestDeployComposeServiceDeploysWhenDigestMismatches(t *testing.T) {
+	file := writeComposeFile(t, "services:\n  web:\n    image: nginx:latest\n")
+	stubCompare(t,
+		func(context.Context, string) ([]string, error) {
+			return []string{"index.docker.io/library/nginx@sha256:abc"}, nil
+		},
+		func(context.Context, string) (string, error) {
+			return "sha256:different", nil
+		},
+	)
+	calls := stubDeploySteps(t)
+
+	err := DeployComposeService(context.Background(), testComposeService(file, "web"), discardLogger())
+	if err != nil {
+		t.Fatalf("DeployComposeService() = %v, want nil", err)
+	}
+	if got := strings.Join(*calls, ","); got != "pull:web,up:web" {
+		t.Errorf("deploy steps = %q, want %q", got, "pull:web,up:web")
 	}
 }
