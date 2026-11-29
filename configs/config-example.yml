@@ -1,8 +1,7 @@
 interval_seconds: 10
 
 services:
-  - nginx:
-    name: web
+  - name: web
     image: nginx
     deployer: compose
     update_policy: "update"

@@ -279,6 +279,24 @@ func TestValidateReturnsAllProblemsAtOnce(t *testing.T) {
 	}
 }
 
+// TestLoadExampleConfig keeps configs/config-example.yml in sync with the
+// loader and validation rules (paths in the example are repo-root
+// relative, so run from the repo root).
+func TestLoadExampleConfig(t *testing.T) {
+	t.Chdir("../..")
+
+	cfg, err := Load("configs/config-example.yml")
+	if err != nil {
+		t.Fatalf("example config must be valid: %v", err)
+	}
+	if len(cfg.Services) != 1 {
+		t.Fatalf("len(Services) = %d, want 1", len(cfg.Services))
+	}
+	if cfg.Services[0].Name != "web" {
+		t.Errorf("service name = %q, want %q (must match the compose example's service key)", cfg.Services[0].Name, "web")
+	}
+}
+
 func validService(name string) Service {
 	return Service{
 		Name:     name,
